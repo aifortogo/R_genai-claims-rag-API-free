@@ -1,0 +1,614 @@
+---
+title: "Claims triage with RAG (in R)"
+subtitle: "**Local **RAG**(<span style='background-color: #b2f4f4c0;'>Retrieval</span>-<span style='background-color: #7FFF00;'>Augmented</span> <span style='background-color: #FF8C69;'>Generation</span>) with a simulated LLM(Large Language Model) because we don't want to** - From <span style='background-color: #FFFF00;'>**the idea**</span> to  <span style='background-color: #FFFF00;'>**the implementation**</span>: retrieval, evaluation and business case"
+author: "Maurice Teko"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r packages, message=FALSE, warning=FALSE}
+rm(list = ls())
+library(keras3)
+library(lime)
+library(tidyquant)
+library(rsample)
+library(recipes)
+library(yardstick)
+library(corrr)
+library(readr)
+library(ggplot2)
+library(forcats)
+library(tidyr)
+library(tidyverse)
+library(jsonlite)
+library(knitr)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center", out.width = "90%")
+invisible(Sys.setlocale("LC_ALL", "C.UTF-8"))
+pct <- function(x) paste0(formatC(100 * x, format = "f", digits = 1), "%")
+```
+
+
+
+> **Disclaimer:**  
+<span style='background-color: #FFC0CB;'>The data I used here is purely ***synthetic (simulation data)*** and the LLM - ***(answer generator - is a simulated LLM)*** (i.e a rule-based, since we made the choice to do not inlude an API key to call a real model)^[It is an R function, simulated_llm() in rag.R, that plays the role of the LLM without being one.
+It does not understand the text: it applies fixed rules.
+Used because there is no API key to call a real model.
+What it does, for each claim:
+1- It takes the clause ranked first by the retrieval.
+2- Coverage and cited clause: it copies them from that clause.
+3- Decision: it comes from the clause type. A coverage, a deductible or a ceiling gives "covered", an exclusion gives "excluded", a conditional or procedural clause gives "to verify".
+4- Priority and "to verify" flag: it applies rules on the amount, the delay and the supporting documents, extracted from the text with regular expressions.
+What a real LLM would do on top of that: read the claim and several clauses, then choose which one applies, even when the retrieval gets the rank wrong. It would also write the justification.].  
+The figures measure the ***retrieval*** and the mechanics of the pipeline, not the quality of a real LLM. And also the ***ellmer*** adapter^[ellmer is an R package that lets you call a real LLM (Claude, GPT, etc.) from R. An adapter here is a small piece of code that plugs this LLM into the pipeline in place of the simulated generator. In the project, it is R/llm_ellmer.R. It does three things:
+° It sends the LLM the claim and the clauses found by the retrieval.
+° It enforces a structured output (type_object): coverage, decision, cited clause, priority, etc., in the same format as simulated_llm().
+° It checks the citation: if the LLM cites a clause that is not among those retrieved, the answer is rejected.
+The rest of the pipeline does not change: retrieval, field extraction and evaluation work the same way. You only need to replace simulated_llm() with the ellmer call. It has never run with a real API key (R_genai-claims-rag-API-free/test_llm_adapter.R only tests it without a key),].</span>
+
+
+
+# Overview
+
+
+The steps, in order:
+
+1. **The problem to solve: <span class="underline">Automated & Accelerating new insurance Claims Triaging</span>** 
+2. **The process**
+3. **Step 1: The data we used - synthetic data**
+4. **Step 2: The RAG pipeline**
+5. **Step 3: Evaluation on the test set**
+6. **Step 4: Illustrative business case**
+7. **From prototype to a real LLM**
+8. **Limits and next steps**
+
+
+# The problem to solve: Automated & accelerating new insurance Claims triaging  
+
+**The problem** :   
+
+<span style='background-color: #b2f4f4c0;'>**Every day, our claims handlers** receive new insurance claims submitted as **unstructured free text** (emails, written statements, incident reports)</span>.    
+A handler reads it, looks for the clause in the general conditions that applies, then decides: **covered**, **excluded** or **to verify**.  
+This manual look-up process creates operational bottlenecks, extends the time-to-settlement for our policyholders, and increases operational costs.  
+   
+**How to solve this problem?** :   
+
+The goal of this project is to implement an AI assistant that automates the initial contract mapping and pre-triage phase. 
+The core directive of this initiative is to **accelerate processing speed without losing traceability**.   The system will not make opaque automated decisions; instead, it acts as a **co-pilot** where **every single recommendation is legally justified by citing the specific contract clause**.
+
+**Two possible approaches** :
+
+° **Supervised classification** (classic **NLP** - Natural Language Processing): often more accurate, but it requires labelling thousands of claims beforehand (and specifically in **Belgium**, we have to take the language into account, which multiplies the cost. Is it in **Dutch**, **French**, **German**, **English**, a **mix of several languages**,...), and retraining whenever the contract changes. It does not cite a clause.
+
+° **RAG** (*retrieval-augmented generation*): first retrieve the relevant clauses, then generate a structured output from them alone. No labels needed, the clauses can be edited without retraining, and the citation is native.
+
+
+
+
+# The process
+The process has four steps.
+
+```{r schema, echo=FALSE, fig.cap="Execution order of the scripts and files produced."}
+
+include_graphics("E:/data/Projects/Gen_AI_business_case_with_RAG/Triage_et_extraction_de_sinistre/genai-claims-rag/R_genai-claims-rag-API-free/docs/process_scripts_en.png")
+```
+
+| Step | Command | Output |
+|:--:|:--|:--|
+| 1 | `Rscript R_genai-claims-rag-API-free/gen_data.R` | `data/conditions_generales.md`, `data/claims.csv` |
+| 2 | `Rscript R_genai-claims-rag-API-free/run_eval.R` | `results/metrics.json`, `predictions.csv`, `selective_curve.csv` |
+| 3 | `Rscript R_genai-claims-rag-API-free/make_figures.R` | `results/figures/fig1…fig3` |
+| 4 | `Rscript R_genai-claims-rag-API-free/roi.R` | `results/roi.csv` |
+
+# Step 1: The synthetic data
+
+The goal here is to simulate our own dataset so that we can run the project and give an overview of what is possible in record time, without waiting for the real data.
+Of course, with real data we could know the real distributions of claims and be more precise in the simulation while taking **GDPR** into account (by removing the personal side of the data)-for that synthetic data is an amazing solution, here to be honest we call it synthetic but it's purely simulation.
+
+This step produces two files in `data/`:
+
+°  The **general conditions** (34 fictitious clauses, home and motor) and
+
+°  **438 labelled claims**.
+
+
+
+
+```{r gen-data}
+gen <- new.env()
+source("gen_data.R", local = gen, encoding = "UTF-8")
+```
+
+
+
+> **And why do we need to label the claims?**    
+Labels are the ground truth. Without them you can run the pipeline but you can’t tell whether it is right.
+In this project each claim carries the expected answer: the correct clause (clause_id), the coverage (garantie), the decision (**couvert**, **exclu** or **a_verifier**), the priority and the **"to verify"** flag. They are used for three things:  
+° **Evaluation**. Every metric compares a prediction with a label. Without labels we would have outputs but no accuracy figure.     
+° **Tuning**. The confidence threshold for automation is chosen on the 176 dev claims, where the labels tell you what accuracy you get at each threshold. Then it is checked on the 262 test claims.    
+° **The supervised baseline**. The baseline model (multinom) is trained on the dev labels. This is where labelling cost matters. The RAG needs labels only to measure and tune, while the baseline needs them to work at all.     
+The baseline scores higher on this synthetic data (0.91 against 0.76 decision accuracy), but it needs labelled history and the RAG doesn’t. So the labels  depend on the approach:  
+° **RAG**: you need a small labelled set, enough to measure it and set the threshold.     
+° **Supervised model**: you need many labels, and you have to relabel when the clauses change.    
+In a real project, an expert would label a sample of real claims. Here the generator labels them for free, because it creates each claim from a known clause. That is also why the priority and flag metrics are almost perfect by construction.
+
+
+
+## The clauses
+
+Each clause carries a **product** (`HAB` or `AUTO`), meaning (`Habitation`, i.e. home, or `Automobile`, i.e. motor), a **coverage** (`garantie`) and a **type**.
+The type is what decides the answer: a coverage, deductible or ceiling clause leads to **"covered"**, an exclusion to **"excluded"**, a conditional or procedural clause to **"to verify"**.
+
+```{r clauses-table}
+cl <- do.call(rbind, lapply(gen$clauses, function(x)
+  data.frame(clause = x$id, produit = x$produit, garantie = x$garantie, type = x$type, titre = x$titre)))
+kable(table(produit = cl$produit, type = cl$type), caption = "Number of clauses by product and by type")
+```
+
+And the list of clauses.
+```{r clauses-liste}
+rmarkdown::paged_table(cl)
+```
+
+Here is one clause in full, as it is written in `data/conditions_generales.md` (the document base that the RAG indexes):
+
+```{r une-clause}
+x <- gen$clauses[[which(cl$clause == "AUTO-RC-X")]]
+cat(paste0("### Article ", x$id, " — ", x$titre), sprintf("[produit: %s | garantie: %s | type: %s]", x$produit, x$garantie, x$type),
+    strwrap(x$texte, 110), sep = "\n")
+```
+
+## The claims
+
+Each claim is a free text written from template sentences, with an amount, sometimes supporting documents or a reporting delay, then noise.
+
+```{r donnees}
+claims <- read.csv("data/claims.csv", encoding = "UTF-8", na.strings = "", stringsAsFactors = FALSE)
+kable(addmargins(table(set = claims$split, decision = claims$decision)), caption = "Claims by set and by expected decision")
+```
+
+Five claims drawn at random, with their labels:
+
+```{r exemples}
+set.seed(7)
+kable(claims[sample(nrow(claims), 5), c("texte", "clause_id", "decision", "priorite", "montant_eur")], row.names = FALSE)
+```
+
+The labels are not guessed: they are **computed by rules** from the clause used to write the claim.
+
+- **Decision**: it comes from the clause type (see above).
+- **Priority**: high if an injury or an uninhabitable home is mentioned, if the amount reaches €8,000 or if it is a fire; low below €1,500; medium otherwise, including when there is no amount.
+- **"To verify" flag**: 1 if the decision is "to verify", if the reporting delay exceeds 8 days, or if the amount reaches €8,000 without supporting documents.
+
+One claim in detail, field by field:
+
+```{r un-dossier}
+one <- claims[claims$clause_id == "HAB-VOL-P", ][1, ]
+cat(strwrap(one$texte, 110), sep = "\n")
+kable(data.frame(field = names(one)[-3], value = unlist(one[-3]), row.names = NULL))
+```
+
+The texts deliberately contain noise: pleasantries, contract number, typos, accents removed.   
+This is what makes the retrieval hard, and what brings these synthetic data a little closer to real claims.  
+
+***And then this noise, inadequate here, is the basis of so many things for turning a deterministic model into a stochastic model(real life predictive model) and then a Bayesian one, a whole associated statistical theory!!!***
+
+# Step 2: The RAG   
+First of all, what is the purpose of a ***RAG***.    
+
+>**Google Model AI definition:**  
+<span style='background-color: #00FF00;'>**The primary purpose of Retrieval-Augmented Generation (RAG) is to optimize the output of a Large Language Model (LLM) by pulling relevant, real-time, or private information from external knowledge bases before generating a response. Instead of relying solely on the static data a model was originally trained on, RAG acts like an "open-book exam" for AI. It dramatically improves the quality of AI responses by addressing three core limitations of standard LLMs (Eliminating "Hallucinations", Accessing Private or Proprietary Data,Maintaining Real-Time / Current Information)**</span>
+
+
+The code is written without a search library, to show the mechanics.   
+
+1. **Cleaning** of the query: we remove the sentences that carry an amount, supporting documents or a delay.   
+These fields are extracted separately, and leaving them in the query pollutes the search.
+
+2. **Product filter**: the contract is known, so we search only among the home or motor clauses.
+
+3. **Retrieval**: two lexical scores^[A lexical score measures the similarity between the query and a clause based on the words they have in common, without understanding the meaning.
+A semantic model (embeddings) would instead compare the meaning.], **BM25**^[same idea, with two improvements. The repetition of a word is capped (the tenth "fire" adds almost nothing more), and the length of the clause is taken into account so as not to favour long texts. It is the standard of classic search engines.] and **TF-IDF**^[a word counts more if it is frequent in the clause (TF) and rare across all the clauses (IDF). "Fire" is discriminating, "coverage" is not. Each clause and the query become weight vectors, and we measure their angle (cosine similarity).], combined by **rank fusion (RRF - Reciprocal Rank Fusion)**^[(BM25 and TF-IDF produce scores on different scales, which cannot be added. So we go through their ranks:
+score = 1/(60 + BM25 rank) + 1/(60 + TF-IDF rank)
+A clause that is well ranked by both methods rises to the top. The constant 60 is the usual value: it prevents a single 1st rank from crushing everything else.].
+
+4. **Generation**: a JSON with the coverage, the decision, the cited clause, the priority, the amount and the "to verify" flag.
+
+5. **Confidence threshold**: the gap between the two best BM25 scores decides whether the claim goes to automatic processing or to human review.  
+
+**Here is the steps of the RAG pipeline script**  
+
+## RAG pipeline  
+
+### RAG pipeline-part I
+
+```{r rag-diagram0}
+source("make_rag_parts.R")
+ #fig.width = 12, fig.height = rag_part_height(1)   # then 2, 3, 4
+draw_rag_part(1)
+```
+
+
+### RAG pipeline-part II
+
+
+```{r rag-diagram1}
+source("make_rag_parts.R")
+ #fig.width = 12, fig.height = rag_part_height(1)   # then 2, 3, 4
+draw_rag_part(2)
+```
+
+
+### RAG pipeline-part III
+
+
+```{r rag-diagram2}
+source("make_rag_parts.R")
+ #fig.width = 12, fig.height = rag_part_height(1)   # then 2, 3, 4
+draw_rag_part(3)
+```
+
+
+### RAG pipeline-part IV
+
+
+```{r rag-diagram3}
+source("make_rag_parts.R")
+ #fig.width = 12, fig.height = rag_part_height(1)   # then 2, 3, 4
+draw_rag_part(4)
+```
+
+<!-- ```{r rag-diagram2,fig.width = 16, fig.height = 13.4} -->
+<!-- source("make_rag_diagram.R"); draw_rag()   # chunk with fig.width=16, fig.height=13.4 -->
+<!-- ``` -->
+
+
+## Evaluation of the RAG pipeline    
+
+Here is the process of Evaluation of the RAG pipeline on the test set (only extra package: nnet)
+
+### Evaluation of pipeline-part I
+
+```{r draw_eval_part1}
+source("make_eval_parts.R")
+draw_eval_part(1)
+```
+
+
+### Evaluation of pipeline-part II
+
+```{r draw_eval_part2}
+source("make_eval_parts.R")
+draw_eval_part(2)
+```
+
+### Evaluation of pipeline-part III
+
+```{r draw_eval_part3}
+source("make_eval_parts.R")
+draw_eval_part(3)
+```
+
+### Evaluation of pipeline-part IV
+
+```{r draw_eval_part4}
+source("make_eval_parts.R")
+draw_eval_part(4)
+```
+
+## Demonstration on one claim
+
+
+**let us recall the general conditions**.
+
+```{r demo-setup}
+source("rag.R")
+chunks <- load_chunks("data/conditions_generales.md")
+ix <- build_index(chunks)
+cat(length(chunks), "chunks,", length(ix$clause_ids), "clauses indexed\n")
+```
+
+**We take the first claim of the test set**.
+
+```{r demo-claim2, message=FALSE, warning=FALSE}
+ex <- claims[claims$split == "test", ][1, ]
+cat("Claim:\n", ex$texte, "\n\n")
+
+```
+
+**Query after cleaning**.
+```{r demo-claim3 , message=FALSE, warning=FALSE}
+
+cat("Query after cleaning:\n", clean_query(ex$texte), "\n\n")
+str(extract_fields(ex$texte))
+```
+
+**Here are the three best-ranked clauses (RRF fusion, product filter on)**:
+
+```{r demo-top3}
+r <- search(ix, clean_query(ex$texte), "rrf", product = ex$produit)
+top <- r$order[1:3]
+kable(data.frame(rank = 1:3, clause = ix$clause_ids[top], type = ix$cl$type[top],
+                 title = ix$cl$titre[top], rrf_score = round(r$score[top], 4)), row.names = FALSE)
+```
+
+And the pipeline output for this claim, to compare with the expected label.
+It is simply the first row of the test set, and here the pipeline is right; it gets about one claim in four wrong on the decision (see below).
+
+```{r demo-sortie}
+out <- run_pipeline(ix, ex)
+kable(data.frame(field = c("cited clause", "decision", "priority", "to-verify flag"),
+                 predicted = c(out$pred_clause, out$pred_decision, out$pred_priorite, out$pred_flag),
+                 expected = c(ex$clause_id, ex$decision, ex$priorite, ex$flag_verif)), row.names = FALSE)
+```
+
+# Step 3: evaluation on the test set
+
+The results are read from `results/metrics.json`, produced by `run_eval.R`.
+They are therefore not recomputed here.
+
+```{r metrics}
+m <- fromJSON("results/metrics.json")
+tab <- function(l) as.data.frame(t(sapply(l, unlist)))
+```
+
+## Retrieval
+
+Is the right clause among the first k? (`recall@k`^[These are two measures of retrieval quality: is the right clause (the one used to write the claim) in the results, and at which rank?], and `mrr`^[] for the mean reciprocal rank)
+
+`Recall@k`: the share of claims for which the right clause is among the first k retrieved.
+1. **`Recall@1`**: the right clause is ranked first.
+2. **`Recall@3`**: it is in the top 3.
+3. **Example**: out of 100 claims, if the right clause is 1st for 80 of them and in the top 3 for 92, then **`recall@1`** = 0.80 and **`recall@3`** = 0.92.
+This is useful because the generator only sees the k clauses retrieved: if the right one is not among them, it cannot cite it.
+
+`MRR (Mean Reciprocal Rank)`: for each claim, we take 1 / (rank of the right clause), then we average.
+
+1. **Rank 1** gives 1, rank 2 gives 0.5, rank 3 gives 0.33, rank 10 gives 0.1.
+2. **Example**: ranks 1, 2 and 4 give (1 + 0.5 + 0.25) / 3 ≈ 0.58.
+
+**The MRR rewards a good rank more than an average rank: going from rank 2 to rank 1 counts a lot, going from rank 9 to rank 10 hardly at all. It equals 1 if the right clause is always first.**
+
+**Difference**: `recall@k` is a yes/no (in the top k or not), whereas the MRR takes the exact position into account. Together they give the full picture.
+In run_eval.R, they are computed for BM25, TF-IDF and RRF, and this is what is used in the ablation.
+
+```{r retrieval-tab}
+kable(round(tab(m$retrieval), 4), caption = paste0("Test set, n = ", m$n_test))
+```
+
+**BM25 alone does almost as well as RRF fusion**: on this data, the fusion adds nothing.
+
+## What improved the retrieval
+
+```{r ablation-tab}
+ab <- tab(m$ablation_rrf)
+kable(round(ab[, c("recall@1", "recall@3", "recall@5", "decision_acc")], 3),
+      caption = "Ablation (RRF fusion): from naive RAG to final RAG")
+```
+
+```{r fig1, echo=FALSE}
+include_graphics("results/figures_en/fig1_retrieval_ablation.png")
+```
+
+The **product filter** and the **query cleaning** weigh more than score fusion: the administrative noise and the confusion between products were the real problems.
+
+## RAG or supervised model?
+
+The baseline is a multinomial regression (`nnet::multinom`) on TF-IDF, trained on the 176 dev claims.
+
+```{r baseline-tab}
+kable(data.frame(
+  model = c("Naive RAG", "Final RAG (simulated generator)", "Supervised baseline", "Ceiling: right choice in the top 3"),
+  `decision accuracy` = pct(c(m$ablation_rrf$naif$decision_acc, m$pipeline$rrf$decision_acc,
+                                       m$baseline_ml$decision_acc, m$pipeline$rrf$citation_in_top3)),
+  check.names = FALSE))
+```
+
+```{r fig2, echo=FALSE}
+include_graphics("results/figures_en/fig2_decision_accuracy.png")
+```
+
+On templated data, **the supervised model wins**. RAG requires no labels, cites its sources and follows an edited clause without retraining. The ceiling is not a result: it is a bound, that of a perfect reader who would choose the right clause among the top 3.
+
+## Automating with a safeguard
+
+The confidence threshold is **chosen on dev** to aim at 90% accuracy, then **applied to the test set**.
+
+```{r selective-tab}
+s <- m$selective
+kable(data.frame(
+  measure = c("Chosen threshold", "Automated share (dev)", "Automated share (test)", "Accuracy of automated claims (test)", "Errors among automated claims"),
+  value = c(round(s$tau, 3), pct(s$dev_automation_rate), pct(s$test_automation_rate), pct(s$test_accuracy_auto),
+             paste(s$test_errors_in_auto, "out of", s$test_n_auto))))
+```
+
+```{r fig3, echo=FALSE}
+include_graphics("results/figures_en/fig3_selective_prediction.png")
+```
+
+**The threshold did not transfer**: the accuracy on the test set is below the 90% target. It is a negative result that we keep. In practice, we calibrate on a separate set, with a margin.
+
+# Step 4: illustrative business case
+
+`R/roi.R` converts the automation and the error rate into hours saved, then into annual net gain. **Only these two rates are measured**; volume, costs and durations are assumptions to be replaced by the figures of the target company.
+
+```{r roi-tab}
+roi <- read.csv("results/roi.csv", encoding = "UTF-8", check.names = FALSE)
+kable(roi, col.names = c("Scenario", "Automation", "Errors", "Minutes / claim", "Hours saved",
+                         "Gross gain (€)", "Net gain / year (€)", "Payback (months)"), format.args = list(big.mark = ","))
+```
+
+
+
+# From prototype to a real LLM
+
+`llm_ellmer.R` replaces the simulated generator with an LLM call with **structured output** (`ellmer::type_object`). A **safeguard** switches the claim to "to verify" if the cited clause is not among the passages supplied.
+
+```{r llm, eval=FALSE}
+source("llm_ellmer.R")
+preds <- run_pipeline_llm(ix, claims[claims$split == "test", ], k = 2)
+#preds_checkpoint.rds
+```
+
+Note: Note that 262 claims at ~4 seconds per claim takes about 18–20 minutes total on the free tier.   
+If you want to test on a small batch first before running all 262, 
+<!-- run head(claims[claims$split == "test", ], 10) first 
+—and remember to delete preds_checkpoint.rds when you want a completely fresh run!) -->
+
+
+1. Joindre les prédictions LLM aux vraies étiquettes du jeu de test  
+
+Confusion matrix and precision / Recall / F1 per class pour `pred_decision`
+```{r llmresults1, eval=FALSE}
+# 1. Joindre les prédictions LLM aux vraies étiquettes du jeu de test
+test_df <- claims[claims$split == "test", ]
+eval_df <- merge(test_df, preds, by = "claim_id")
+
+# --- CHECK COLUMNS NAMES (vérité terrain dans `claims`) ---
+col_true_decision <- "decision"    # ou "true_decision" / "label"
+col_true_clause   <- "clause_id"   # ou "clause_attendue" / "true_clause"
+col_true_garantie <- "garantie"    # optionnel
+col_true_priorite <- "priorite"    # optionnel
+# --------------------------------------------------------------------
+
+```
+
+
+ 2.Confusion matrix and precision / Recall / F1 per class pour `pred_decision`
+
+
+```{r llmresults2, eval=FALSE}
+eval_classification <- function(y_true, y_pred, name = "Decision") {
+  classes <- sort(unique(c(as.character(y_true), as.character(y_pred))))
+  cm <- table(Vrai = factor(y_true, levels = classes),
+              Pred = factor(y_pred, levels = classes))
+  
+  acc <- sum(diag(cm)) / sum(cm)
+  
+  metrics <- do.call(rbind, lapply(classes, function(cl) {
+    tp <- cm[cl, cl]
+    fp <- sum(cm[, cl]) - tp
+    fn <- sum(cm[cl, ]) - tp
+    prec <- if ((tp + fp) > 0) tp / (tp + fp) else NA_real_
+    rec  <- if ((tp + fn) > 0) tp / (tp + fn) else NA_real_
+    f1   <- if (!is.na(prec) && !is.na(rec) && (prec + rec) > 0) 2 * prec * rec / (prec + rec) else NA_real_
+    data.frame(Classe = cl, Support = sum(cm[cl, ]),
+               Precision = round(prec, 3), Rappel = round(rec, 3), F1 = round(f1, 3))
+  }))
+  
+  cat(sprintf("\n=== %s (Accuracy globale : %.1f%% | Macro-F1 : %.3f) ===\n",
+              name, 100 * acc, mean(metrics$F1, na.rm = TRUE)))
+  print(cm)
+  cat("\nDétail par classe :\n")
+  print(metrics, row.names = FALSE)
+  invisible(list(accuracy = acc, cm = cm, metrics = metrics))
+}
+
+res_dec <- eval_classification(eval_df[[col_true_decision]], eval_df$pred_decision, "DÉCISION")
+```
+
+ 3. Évaluation de `pred_clause` & diagnostic du garde-fou anti-hallucination
+
+```{r llmresults3, eval=FALSE}
+clause_exact <- mean(eval_df$pred_clause == eval_df[[col_true_clause]], na.rm = TRUE)
+in_top3      <- mapply(function(true_c, t3) true_c %in% strsplit(t3, ";")[[1]],
+                       eval_df[[col_true_clause]], eval_df$top3)
+guardrail_triggered <- sum(eval_df$pred_flag == 1 & eval_df$pred_decision == "a_verifier")
+
+cat(sprintf("\n=== CLAUSE CITÉE & RETRIEVAL ===\n"))
+cat(sprintf("Exact Match (pred_clause == vraie clause) : %.1f%%\n", 100 * clause_exact))
+cat(sprintf("Vraie clause présente dans Top-3 retrieval : %.1f%%\n", 100 * mean(in_top3)))
+cat(sprintf("Dossiers marqués 'a_verifier' (flag = 1)   : %d / %d (%.1f%%)\n",
+            guardrail_triggered, nrow(eval_df), 100 * guardrail_triggered / nrow(eval_df)))
+
+if (col_true_garantie %in% names(eval_df)) {
+  cat(sprintf("Accuracy Garantie                         : %.1f%%\n",
+              100 * mean(eval_df$pred_garantie == eval_df[[col_true_garantie]], na.rm = TRUE)))
+}
+if (col_true_priorite %in% names(eval_df)) {
+  cat(sprintf("Accuracy Priorité                         : %.1f%%\n",
+              100 * mean(eval_df$pred_priorite == eval_df[[col_true_priorite]], na.rm = TRUE)))
+}
+
+```
+Remplacez `preds_base` par le nom de votre dataframe baseline
+
+```{r llmresults4, eval=FALSE}
+
+preds_base<-preds
+# Remplacez `preds_base` par le nom de votre dataframe baseline
+comp <- merge(
+  eval_df[, c("claim_id", "texte", col_true_decision, col_true_clause, "pred_decision", "pred_clause")],
+  preds_base[, c("claim_id", "pred_decision", "pred_clause")],
+  by = "claim_id",
+  suffixes = c("_llm", "_base")
+)
+
+summary_comp <- data.frame(
+  Modele = c("Baseline", "Gemini Flash-Lite (ellmer)"),
+  Accuracy_Decision = round(100 * c(
+    mean(comp$pred_decision_base == comp[[col_true_decision]]),
+    mean(comp$pred_decision_llm  == comp[[col_true_decision]])
+  ), 1),
+  Exact_Match_Clause = round(100 * c(
+    mean(comp$pred_clause_base == comp[[col_true_clause]]),
+    mean(comp$pred_clause_llm  == comp[[col_true_clause]])
+  ), 1)
+)
+
+cat("\n=== COMPARAISON BASELINE vs LLM ===\n")
+print(summary_comp, row.names = FALSE)
+
+# Inspecter les cas où le LLM gagne vs où la baseline gagne
+llm_wins  <- subset(comp, pred_decision_llm == comp[[col_true_decision]] & pred_decision_base != comp[[col_true_decision]])
+base_wins <- subset(comp, pred_decision_llm != comp[[col_true_decision]] & pred_decision_base == comp[[col_true_decision]])
+cat(sprintf("\nGains du LLM sur la baseline : %d cas | Régressions : %d cas\n", nrow(llm_wins), nrow(base_wins)))
+
+
+```
+
+
+
+
+# Limits and next steps
+
+**Current results**
+
+What this implies for your results:
+
+If the retrieval gets the clause wrong, the decision is wrong too: the simulator makes up for nothing. This is why RAG reaches 76% on the decision, against an 82% ceiling with the top 3.
+The priority (98%) and the "to verify" flag are almost perfect because the simulator uses the same rules as those that created the labels. It is circular: these figures prove nothing about a real LLM, and it is better not to put them forward in an interview.
+The solid results are those of the retrieval, that is, the right clause in the top k. They do not depend on the simulator.
+
+**Limits**
+
+- Data generated from templates, cleaner than real claims.
+- Simulated generator: no conclusion possible on the quality of a real LLM.
+- Lexical retrieval only, without embeddings.
+- Poorly calibrated confidence threshold.
+What a real LLM would do on top of that: read the claim and several clauses, then choose which one applies, even when the retrieval gets the rank wrong. It would also write the justification.
+
+
+
+**Next steps**
+
+1. Measure a real LLM on the top 5, with the same test set.
+2. Add embeddings and a re-ranker (`ragnar`) and compare with the lexical approach.
+3. Recalibrate the threshold on a separate set, with a margin.
+4. Test on real, anonymised general conditions.
+
+<!-- # Reproduce -->
+
+<!-- ```bash -->
+<!-- Rscript run_all.R                       # run everything (≈ 2 min) -->
+<!-- Rscript -e 'rmarkdown::render("notebook.Rmd")'   # render this notebook to HTML -->
+<!-- ``` -->
+
+<!-- ```{r session, echo=FALSE} -->
+<!-- cat("R", paste(R.version$major, R.version$minor, sep = "."), "| packages :", paste(c("jsonlite", "ggplot2", "nnet", "knitr", "rmarkdown"), collapse = ", ")) -->
+<!-- ``` -->
